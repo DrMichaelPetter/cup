@@ -1,0 +1,13 @@
+# Gradle
+.gradle/
+build/
+
+# IDE
+.idea/
+out/
+*.iml
+*.iws
+
+# Compiled files
+*.class
+testgrammars

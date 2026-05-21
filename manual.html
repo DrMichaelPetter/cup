@@ -875,7 +875,7 @@ supplied action code.  In general, all names beginning with the prefix of
 <tt>CUP$</tt> are reserved for internal uses by CUP generated code. <p> 
 
 The <tt>parser</tt> class contains the actual generated parser.  It is 
-a subclass of <tt>java_cup.runtime.lr_parser</tt> which implements a 
+a subclass of <tt>java_cup.runtime.LrParser</tt> which implements a
 general table driven framework for an LR parser.  The generated <tt>parser</tt>
 class provides a series of tables for use by the general framework.  
 Three tables are provided:
@@ -928,7 +928,7 @@ available for customization include:
     by calling the parser method <tt>done_parsing()</tt>, and finally
     throws an exception.  (In general <tt>done_parsing()</tt> should be called 
     at any point that parsing needs to be terminated early).
-</dd><dt><tt>public List<Integer> expected_token_ids()</tt>
+</dd><dt><tt>public IntArrayStack expected_token_ids()</tt>
 </dt><dd>This method informs during parsing and especially when handling
     parsing problems and invalid input about valid continuations for parsing.
     It returns a list of integer constants which correspond to the constants
@@ -1016,7 +1016,7 @@ public interface Scanner {
 </pre>
 <p>
 In addition to the methods described in <a href="#parser">section
-4</a>, the <code>java_cup.runtime.lr_parser</code> class has two new
+4</a>, the <code>java_cup.runtime.LrParser</code> class has two new
 accessor methods, <code>setScanner()</code> and <code>getScanner()</code>.
 The default implementation of <a href="#scan_method"><code>scan()</code></a>
 is:
@@ -1207,7 +1207,7 @@ their string representations via calls to <code>symbol_name_from_id()</code>.
 Such an action can look like:</p>
 <pre><tt>    stmt ::= expr SEMI | while_stmt SEMI | if_stmt SEMI | ... |
 	     error:e {: 
-                 List<Integer> expected = expected_token_ids();
+                 IntArrayStack expected = expected_token_ids();
                  myIDE.registerParseError(exleft,exright,expected);
              :} SEMI
 	     ;</tt></pre>

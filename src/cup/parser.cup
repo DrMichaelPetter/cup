@@ -19,7 +19,7 @@
       These serve the same purpose as in a normal Java source file
       (and will appear in the generated code for the parser). In this 
       case we are part of the java_cup package and we import both the
-      java_cup runtime system and Hashtable from the standard Java
+      java_cup runtime system and HashMap from the standard Java
       utilities package.
 
     Action code
@@ -90,8 +90,11 @@
 
 package java_cup;
 import java_cup.runtime.*;
-import java.util.Hashtable;
-import java.util.Stack;
+import java_cup.runtime.symbol.complex.*;
+import java.util.List;
+import java.util.Map;
+import java.util.HashMap;
+
 /*----------------------------------------------------------------*/ 
 
 action code {:
@@ -101,22 +104,75 @@ action code {:
     {
       /* if there is no label, or this is an action, just return the original */
       if (lab == null || part.is_action()) return part;
+      var symPart = (symbol_part) part;
 
       /* otherwise build a new one with the given label attached */
-      return new symbol_part(((symbol_part)part).the_symbol(),lab);
+      return new symbol_part(symPart.the_symbol(), lab, symPart.getType());
     }
 
   /** max size of right hand side we will support */
   protected final int MAX_RHS = 200;
 
   /** array for accumulating right hand side parts */
-  protected production_part[] rhs_parts = new production_part[MAX_RHS];
+  protected production_part[] rhs_parts = new production_part[MAX_RHS + 1];
+  /**
+   * rhsParts cache (for temporarily shelving rhs_parts,
+   * the length of each array stored is the value of rhs_pos at the time of shelving)
+   */
+  private final List<production_part[]> rhsPartsCache = new ArrayList<>();
+  private final List<List<production_part>> subNtRecord = new ArrayList<>();
+  /** The name of the last child non_terminal (used to help symbol_id read the name, which is then set to null) */
+  private String lastSubNtName = null;
 
   /** where we are currently in building a right hand side */
   protected int rhs_pos = 0;
 
   /** start a new right hand side */
-  protected void new_rhs() {rhs_pos = 0; }
+  protected void new_rhs() { rhs_pos = 0; }
+
+  /**
+   * Sometimes we need to temporarily shelve an existing rhs and restore it later.
+   * <br/>
+   * This method is used to store a copy of the current rhs so that it is not affected by subsequent operations.
+   * <br/>
+   * This method should be used in pairs with popRhsCache.
+   */
+  private void cacheRhs() {
+    production_part[] cache = new production_part[rhs_pos];
+    if (rhs_pos != 0) {
+      System.arraycopy(rhs_parts, 0, cache, 0, rhs_pos);
+    }
+    rhsPartsCache.add(cache);
+    new_rhs();
+  }
+
+  /**
+   * Sometimes we need to temporarily shelve an existing rhs and restore it later.
+   * <br/>
+   * This method is used to restore a previously shelved rhs.
+   * <br/>
+   * Make sure you've called cacheRhs before calling this method.
+   */
+  private void popRhsCache() {
+    production_part[] cache = rhsPartsCache.remove(rhsPartsCache.size() - 1);
+    System.arraycopy(cache, 0, rhs_parts, 0, cache.length);
+    rhs_pos = cache.length;
+  }
+
+  private void addSubNt(non_terminal nt) throws internal_error {
+    subNtRecord.get(subNtRecord.size() - 1).add(new symbol_part(nt));
+  }
+
+  private void newSubNtList() throws internal_error {
+    if (!subNtRecord.isEmpty()) {
+      throw new internal_error("Anonymous non-terminals cannot be nested");
+    }
+    subNtRecord.add(new ArrayList<>());
+  }
+
+  private List<production_part> popSubNtList() {
+    return subNtRecord.remove(subNtRecord.size() - 1);
+  }
 
   /** add a new right hand side part */
   protected void add_rhs_part(production_part part) throws java.lang.Exception
@@ -126,14 +182,14 @@ action code {:
 			     MAX_RHS + " symbols and actions"); 
 	  for (int i=0;i<rhs_pos;i++)
 	  	if (part.label()!=null && part.label().equals(rhs_parts[i].label()))
-		  this.parser.report_error("Label '"+part.label()+"' for symbol #"+rhs_pos+" already used for symbol #"+i+"; compilation will fail",part);
+		  report_error("Label '"+part.label()+"' for symbol #"+rhs_pos+" already used for symbol #"+i+"; compilation will fail",part);
       rhs_parts[rhs_pos] = part;
       rhs_pos++;
     }
 
   /** string to build up multiple part names */
-  protected String multipart_name = new String();
-  protected Stack<String> multipart_names = new Stack<>();
+  protected String multipart_name = "";
+  protected ArrayStack<String> multipart_names = new ArrayStack<>();
   /** append a new name segment to the accumulated multipart name */
 
 //  TUM CHANGES
@@ -149,10 +205,10 @@ action code {:
 // TUM CHANGES
 
   /** table of declared symbols -- contains production parts indexed by name */
-  protected Hashtable<String,production_part> symbols = new Hashtable<>();
+  protected Map<String,production_part> symbols = new HashMap<>();
 
   /** table of just non terminals -- contains non_terminals indexed by name */
-  protected Hashtable<String,non_terminal> non_terms = new Hashtable<>();
+  protected Map<String,non_terminal> non_terms = new HashMap<>();
 
   /** declared start non_terminal */
   protected non_terminal start_nt = null;
@@ -180,7 +236,7 @@ action code {:
       if (sp == null) {
 	System.err.println("Could find terminal " + term + " while declaring precedence");
       } else {
-	java_cup.symbol sym = sp.the_symbol();
+	java_cup.GrammarSymbol sym = sp.the_symbol();
 	if (sym instanceof terminal) 
 	  ((terminal)sym).set_precedence(_cur_side, _cur_prec);
 	else System.err.println("Precedence declaration: Can't find terminal " + term);
@@ -194,9 +250,124 @@ action code {:
   }
    
   public String attach_debug_symbol(int id, String code) {
- 	if (!parser.debugSymbols)
+ 	if (!debugSymbols)
  		return code;
  	return "//@@CUPDBG" + id + "\n" + code;
+  }
+
+  private void handle_rhs_expr(
+    boolean is_prec, String term_name, boolean is_namer, String prod_name, boolean isSubList
+  ) throws Exception {
+    java_cup.GrammarSymbol sym = null;
+    if (lhs_nt != null) {
+      non_terminal subNt = null;
+      if (!rhsPartsCache.isEmpty() && isSubList) {
+        subNt = lhs_nt.createSubNt(
+          rhs_parts, rhs_pos, Production.PositionFinder.newInstance(lhs_nt)
+        );
+        lastSubNtName = subNt.name();
+        symbols.put(lastSubNtName, new symbol_part(subNt));
+        addSubNt(subNt);
+      }
+      if (!isSubList && lastSubNtName != null) {
+        subNt = (non_terminal) ((symbol_part) symbols.get(lastSubNtName)).the_symbol();
+      }
+      non_terminal nt = subNt == null ? lhs_nt : subNt;
+      if (is_prec) {
+        /* Find the precedence symbol */
+        if (term_name == null) {
+          System.err.println("No terminal for contextual precedence");
+        } else {
+          sym = ((symbol_part) symbols.get(term_name)).the_symbol();
+        }
+      }
+      if (subNt == null) {
+        boolean exists = java.util.Arrays.stream(rhs_parts, 0, rhs_pos)
+          .anyMatch(
+            part -> {
+              if (part.is_action()) return false;
+              GrammarSymbol symbol = ((symbol_part) part).the_symbol();
+              if (!symbol.is_non_term()) return false;
+              non_terminal partNt = (non_terminal) symbol;
+              return partNt.isAnno() && !partNt.isListBox() && !partNt.isOptBox();
+            }
+          );
+        if (exists) {
+          // The logic here is to determine the index of the production,
+          // we need to know the index in advance in order to insert the action for it.
+          int count = 1;
+          boolean inActionSequence = true;
+          for (int i = 0; i < rhs_pos; i++) {
+            if (rhs_parts[i].is_action()) {
+              if (!inActionSequence) {
+                count++;
+                inActionSequence = true;
+              }
+            } else {
+              inActionSequence = false;
+            }
+          }
+          // insert the action to the first position
+          System.arraycopy(rhs_parts, 0, rhs_parts, 1, rhs_pos++);
+          rhs_parts[0] = new action_part("_pushInlineProd(" + (Production.number() + count) + ");", true);
+        }
+      } else if (subNt.num_productions() != 0) {
+        new_rhs();
+        return;
+      }
+      /* build the production */
+      Production p;
+      if (sym instanceof terminal) {
+        p = new Production(
+          nt, rhs_parts, rhs_pos,
+          ((terminal) sym).precedence_num(),
+          ((terminal) sym).precedence_side()
+        );
+        ((symbol_part) symbols.get(term_name)).the_symbol().note_use();
+      } else {
+        if (is_prec) {
+          System.err.println(
+            "Invalid terminal " + term_name + " for contextual precedence assignment"
+          );
+        }
+        p = new Production(nt, rhs_parts, rhs_pos);
+      }
+      if (is_namer) {
+        if (prod_name == null || prod_name.isEmpty()) {
+          System.err.println("No production name for precedence assignment");
+        } else {
+          p.setProdName(prod_name);
+        }
+      }
+
+      /* if we have no start non-terminal declared and this is
+    		 the first production, make its lhs nt the start_nt
+    		 and build a special start production for it. */
+      if (start_nt == null) {
+        start_nt = lhs_nt;
+
+        /* build a special start production */
+        new_rhs();
+        add_rhs_part(add_lab(new symbol_part(start_nt), "start_val"));
+        add_rhs_part(new symbol_part(terminal.EOF));
+        add_rhs_part(new action_part("RESULT = start_val;"));
+        if (sym instanceof terminal) {
+          emit.start_production = new Production(
+            non_terminal.START_nt,
+            rhs_parts,
+            rhs_pos,
+            ((terminal) sym).precedence_num(),
+            ((terminal) sym).precedence_side()
+          );
+        } else {
+          emit.start_production = new Production(non_terminal.START_nt, rhs_parts, rhs_pos);
+        }
+        new_rhs();
+      }
+    }
+
+    /* reset the rhs accumulation in any case */
+    new_rhs();
   }
 :};
 
@@ -231,7 +402,10 @@ parser code {:
 /*---------------------------------------------------------------- */
 
 init with {: 
-    ComplexSymbolFactory f = new ComplexSymbolFactory();
+    ComplexSymbolFactory f = new ComplexSymbolFactory(
+      GrammarSymConstants.TERMINAL_NAMES,
+      GrammarSymConstants.NON_TERMINAL_NAMES
+    );
     symbolFactory = f;
     lexer = new Lexer(f); 
 :}
@@ -244,9 +418,10 @@ scan with {:
 
 terminal
   PACKAGE, IMPORT, STATIC ,CODE, ACTION, PARSER, TERMINAL, NON, INIT, SCAN, WITH, 
-  START, SEMI, COMMA, STAR, DOT, COLON, COLON_COLON_EQUALS, BAR, PRECEDENCE,
-  LEFT, RIGHT, NONASSOC, PERCENT_PREC, LBRACK, RBRACK, NONTERMINAL, GT, LT,
-  QUESTION, SUPER, EXTENDS, CLASS;
+  START, SEMI, COMMA, STAR, DOT, PLUS, COLON, COLON_COLON, COLON_COLON_EQUALS, BAR, PRECEDENCE,
+  LEFT, RIGHT, NONASSOC, PERCENT_PREC, PERCENT_NAMER,
+  LPAREN, RPAREN, LBRACK, RBRACK, NONTERMINAL, GT, LT, SPREAD,
+  QUESTION, EXCLAMATION, SUPER, EXTENDS, CLASS;
 
 terminal String  ID, CODE_STRING;
 
@@ -260,8 +435,15 @@ non terminal
   precedence_list, preced, terminal_list, precedence_l, declares_term, 
   declares_non_term, class_name;
 
-non terminal String  nt_id, symbol_id, label_id, opt_label, terminal_id,
+non terminal String  nt_id, label_id, opt_label, terminal_id,
                      term_id, robust_id, typearglist, typearguement, wildcard;
+non terminal ObjectPair<String, String> symbol_id;
+non terminal List<ObjectPair> symbol_id_list;
+
+non terminal SymQuantifier opt_quantifier;
+non terminal boolean opt_spread;
+non terminal String star_or_plus, question_or_exclamation;
+non terminal String opt_return_type;
 
 /*----------------------------------------------------------------*/ 
 
@@ -308,7 +490,7 @@ package_spec ::=
 	  emit.package_name = multipart_name;
 
 	  /* reset the accumulated multipart name */
-	  multipart_name = new String();
+	  multipart_name = "";
 	:}
 	SEMI
 	|
@@ -334,7 +516,7 @@ import_spec ::=
 	  emit.import_list.push(multipart_name);
 
 	  /* reset the accumulated multipart name */
-	  multipart_name = new String();
+	  multipart_name = "";
 	:}
 	SEMI
 	|
@@ -345,7 +527,7 @@ import_spec ::=
 	  emit.import_list.push(" static " + multipart_name);
 
 	  /* reset the accumulated multipart name */
-	  multipart_name = new String();
+	  multipart_name = "";
 	:}
 	SEMI
 	;
@@ -443,7 +625,7 @@ symbol ::=
 	error 
 	{:
 	  /* reset the accumulated multipart name */
-	  multipart_name = new String();
+	  multipart_name = "";
 	:}
 	SEMI
 	|
@@ -451,7 +633,7 @@ symbol ::=
 	error 
 	{:
 	  /* reset the accumulated multipart name */
-	  multipart_name = new String();
+	  multipart_name = "";
 	:}
 	SEMI
 	;
@@ -462,7 +644,7 @@ declares_term ::=
 	term_name_list
 	{: 
 	  /* reset the accumulated multipart name */
-	  multipart_name = new String();
+	  multipart_name = "";
 	:}
 	SEMI
 	;
@@ -472,7 +654,7 @@ declares_non_term ::=
 	non_term_name_list
 	{: 
 	  /* reset the accumulated multipart name */
-	  multipart_name = new String();
+	  multipart_name = "";
 	:}
 	SEMI
 	;
@@ -538,16 +720,16 @@ terminal_id ::= term_id:sym
 	  
 /*. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . */ 
 
-term_id ::= symbol_id:sym
+term_id ::= symbol_id:sym_id
         {:
 	  /* check that the symbol_id is a terminal */
-	  if (symbols.get(sym) == null)
+	  if (symbols.get(sym_id.getFirst()) == null)
 	    {
 	      /* issue a message */
-	      ErrorManager.getManager().emit_error("Terminal \"" + sym + 
+	      ErrorManager.getManager().emit_error("Terminal \"" + sym_id.getFirst() +
 			   "\" has not been declared");
 	    }
-          RESULT = sym;
+          RESULT = sym_id.getFirst();
          :};
 
 /*. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . */ 
@@ -571,9 +753,9 @@ start_spec ::=
 	      new_rhs();
 	      add_rhs_part(add_lab(new symbol_part(start_nt), "start_val"));
 	      add_rhs_part(new symbol_part(terminal.EOF));
-	      if (!emit._xmlactions) add_rhs_part(new action_part("RESULT = start_val;"));
+	      add_rhs_part(new action_part("RESULT = start_val;"));
 	      emit.start_production = 
-		     new production(non_terminal.START_nt, rhs_parts, rhs_pos);
+		     new Production(non_terminal.START_nt, rhs_parts, rhs_pos);
 	      new_rhs();
 	    }
 	:}
@@ -621,90 +803,18 @@ rhs_list ::= rhs_list BAR rhs | rhs;
 
 /*. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . */ 
 
-rhs ::= 
-	prod_part_list PERCENT_PREC term_id:term_name 
-	{:
-	  java_cup.symbol sym = null;
-	  if (lhs_nt != null) 
-	    {
-	      /* Find the precedence symbol */
-	      if (term_name == null) {
-		System.err.println("No terminal for contextual precedence");
-		sym = null;
-	      } else {
-		sym = ((symbol_part)symbols.get(term_name)).the_symbol();
-	      }
-	      /* build the production */
-	      production p;
-	      if ((sym!=null) && (sym instanceof terminal)) {
-		p = new production(lhs_nt, rhs_parts, rhs_pos,
-				   ((terminal)sym).precedence_num(),
-				   ((terminal)sym).precedence_side());
-		((symbol_part)symbols.get(term_name)).the_symbol().note_use();
-	      } else {
-		System.err.println("Invalid terminal " + term_name + 
-				   " for contextual precedence assignment");
-		p = new production(lhs_nt, rhs_parts, rhs_pos);
-	      }
-
-	      /* if we have no start non-terminal declared and this is 
-		 the first production, make its lhs nt the start_nt 
-		 and build a special start production for it. */
-              if (start_nt == null)
-		{
-		  start_nt = lhs_nt;
-
-	          /* build a special start production */
-	          new_rhs();
-	          add_rhs_part(add_lab(new symbol_part(start_nt),"start_val"));
-	          add_rhs_part(new symbol_part(terminal.EOF));
-		  if (!emit._xmlactions) add_rhs_part(new action_part("RESULT = start_val;"));
-		  if ((sym!=null) && (sym instanceof terminal)) {
-		    emit.start_production = 
-		      new production(non_terminal.START_nt, rhs_parts, 
-				     rhs_pos, ((terminal)sym).precedence_num(),
-				     ((terminal)sym).precedence_side());
-		  } else {
-		    emit.start_production = 
-		      new production(non_terminal.START_nt, rhs_parts, rhs_pos);
-		  }
-	          new_rhs();
-		}
-	    }
-
-	  /* reset the rhs accumulation in any case */
-	  new_rhs();
-	:}
+rhs ::=
+	prod_part_list PERCENT_PREC term_id:term_name PERCENT_NAMER ID:prod_name
+	{: handle_rhs_expr(true, term_name, false, prod_name, true); :}
+	|
+	prod_part_list PERCENT_NAMER ID:prod_name
+	{: handle_rhs_expr(false, null, true, prod_name, true); :}
+	|
+	prod_part_list PERCENT_PREC term_id:term_name
+	{: handle_rhs_expr(true, term_name, false, null, true); :}
 	|
 	prod_part_list 
-	{: 
-	  if (lhs_nt != null) 
-	    {
-	      /* build the production */
-	      production p = new production(lhs_nt, rhs_parts, rhs_pos);
-
-	      /* if we have no start non-terminal declared and this is 
-		 the first production, make its lhs nt the start_nt 
-		 and build a special start production for it. */
-              if (start_nt == null)
-		{
-		  start_nt = lhs_nt;
-
-	          /* build a special start production */
-	          new_rhs();
-	          add_rhs_part(add_lab(new symbol_part(start_nt),"start_val"));
-	          add_rhs_part(new symbol_part(terminal.EOF));
-		  if (!emit._xmlactions) add_rhs_part(new action_part("RESULT = start_val;"));
-	          emit.start_production = 
-		     new production(non_terminal.START_nt, rhs_parts, rhs_pos);
-
-	          new_rhs();
-		}
-	    }
-	  
-	  /* reset the rhs accumulation in any case */
-	  new_rhs();
-	:} 
+	{: handle_rhs_expr(false, null, false, null, true); :}
 	;
 
 /*. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . */ 
@@ -714,31 +824,91 @@ prod_part_list ::= prod_part_list prod_part | empty;
 /*. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . */ 
 
 prod_part ::=
-	symbol_id:symid opt_label:labid
-	{: 
+	opt_spread:spread symbol_id:symid opt_quantifier:quantifier opt_label:labid
+	{:
 	  /* try to look up the id */
-	  production_part symb = (production_part)symbols.get(symid);
+	  production_part symb = (production_part) symbols.get(symid.getFirst());
 
 	  /* if that fails, symbol is undeclared */
-	  if (symb == null)
-	    {
-	      if (ErrorManager.getManager().getErrorCount() == 0)
-	        ErrorManager.getManager().emit_error("java_cup.runtime.Symbol \"" + symid + 
-			       "\" has not been declared");
-	    }
-	  else
-	    {
-	      /* add a labeled production part */
-	      add_rhs_part(add_lab(symb, labid));
-	    }
+	  if (symb == null) {
+	    if (ErrorManager.getManager().getErrorCount() == 0) {
+	      ErrorManager.getManager().emit_error(
+	        "java_cup.runtime.Symbol \"" + symid.getFirst() + "\" has not been declared"
+	      );
+        }
+      } else if (quantifier != null && symb.is_action()) {
+        if (ErrorManager.getManager().getErrorCount() == 0) {
+	      ErrorManager.getManager().emit_error(
+	        "Action symbol \"" + symid.getFirst() + "\" cannot be used with a quantifier."
+	      );
+        }
+      } else if (spread && symb.is_action()) {
+        if (ErrorManager.getManager().getErrorCount() == 0) {
+          ErrorManager.getManager().emit_error(
+            "Action symbol \"" + symid.getFirst() + "\" cannot use '... 'operator"
+          );
+        }
+      } else if (spread && quantifier != null && quantifier.isList()) {
+        if (ErrorManager.getManager().getErrorCount() == 0) {
+          ErrorManager.getManager().emit_error(
+            "List symbol \"" + symid.getFirst() + "\" cannot use '... 'operator"
+          );
+        }
+      } else {
+        if (quantifier != null) {
+          if (!quantifier.isList()) {
+            // ?
+            non_terminal newNt = ((symbol_part) symb).the_symbol().createOptBox(symbols, null);
+            symb = new symbol_part(newNt, null, symid.getSecond());
+          } else {
+            non_terminal newNt = ((symbol_part) symb).the_symbol().createListBox(
+              symbols, quantifier.getPartList(), quantifier.isAllowTail(), quantifier.isAllowEmpty()
+            );
+            symb = new symbol_part(newNt, null, symid.getSecond() == null ? null : emit.buildListExpr(symid.getSecond()));
+          }
+        } else if (symid.getSecond() != null) {
+          symb = new symbol_part(((symbol_part) symb).the_symbol(), null, symid.getSecond());
+        }
+	    /* add a labeled production part */
+	    production_part part = add_lab(symb, labid);
+	    if (spread) ((symbol_part) part).markInline();
+	    add_rhs_part(part);
+      }
 	:}
 	|
 	CODE_STRING:code_str
-	{: 
+	{:
 	  /* add a new production part */
-	  add_rhs_part(new action_part(attach_debug_symbol(get_new_debug_id(),code_str)));
+      add_rhs_part(new action_part(attach_debug_symbol(get_new_debug_id(),code_str)));
 	:}
 	;
+
+opt_spread ::= SPREAD {: RESULT = true; :} | empty {: RESULT = false; :};
+
+opt_quantifier ::=
+  QUESTION {: RESULT = new SymQuantifier(); :}
+  | star_or_plus:sp {: RESULT = new SymQuantifier(null, "*".equals(sp), false); :}
+  | LBRACK symbol_id_list:list question_or_exclamation:qe RBRACK star_or_plus:sp {:
+    List<production_part> partList = new ArrayList<>(list.size());
+    for (ObjectPair<String, String> item : list) {
+      production_part part = symbols.get(item.getFirst());
+      partList.add(part);
+    }
+    RESULT = new SymQuantifier(partList, "*".equals(sp), "?".equals(qe));
+  :}
+  | empty;
+
+star_or_plus ::=
+  STAR {: RESULT = "*"; :}
+  | PLUS {: RESULT = "+"; :};
+
+question_or_exclamation ::=
+  QUESTION {: RESULT = "?"; :}
+  | EXCLAMATION {: RESULT = "!"; :};
+
+opt_return_type ::=
+    COLON_COLON ID:type {: RESULT = type; :}
+    | empty;
 
 /*. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . */ 
 
@@ -776,7 +946,7 @@ typearglist ::=
 
 typearguement ::=
               type_id
-              {: RESULT = multipart_name; multipart_name = new String(); :}
+              {: RESULT = multipart_name; multipart_name = ""; :}
               | wildcard:w
               {: RESULT = w; :}
               ;
@@ -785,11 +955,9 @@ wildcard ::=
          QUESTION
          {: RESULT = " ? "; :}
          | QUESTION EXTENDS type_id
-         {: RESULT = " ? extends "+multipart_name; multipart_name = new
-         String(); :}
+         {: RESULT = " ? extends "+multipart_name; multipart_name = ""; :}
          | QUESTION SUPER type_id
-         {: RESULT = " ? super "+multipart_name; multipart_name = new
-         String(); :}
+         {: RESULT = " ? super "+multipart_name; multipart_name = ""; :}
          ;
 
 /*. . . . . . . . . . .END TUM CHANGES. . . . . . . . . . . . . . */ 
@@ -882,13 +1050,40 @@ nt_id ::=
 
 symbol_id ::=
 	ID:the_id
-	{: RESULT = the_id; :}
+	{: RESULT = new ObjectPair<>(the_id, null); :}
+	| LPAREN {: cacheRhs(); newSubNtList(); :} opt_return_type:type rhs_list RPAREN
+	{:
+	  var subNtList = popSubNtList();
+	  if (subNtList.size() > 1) {
+	    var subNt = lhs_nt.createSubNts(subNtList);
+        lastSubNtName = subNt.name();
+	    symbols.put(lastSubNtName, new symbol_part(subNt));
+	    for (production_part part : subNtList) {
+	      rhs_pos = 1;
+	      rhs_parts[0] = part;
+	      handle_rhs_expr(false, null, false, null, false);
+	    }
+	  }
+	  RESULT = new ObjectPair<>(lastSubNtName, type);
+	  lastSubNtName = null;
+	  popRhsCache();
+	:}
 	| error
 	{:
 		ErrorManager.getManager().emit_error("Illegal use of reserved word");
-		RESULT="ILLEGAL";
+		RESULT = new ObjectPair<>("ILLEGAL", null);
 	:}
 	;
+
+symbol_id_list ::= symbol_id:item {:
+    List list = new ArrayList<>();
+    list.add(item);
+    RESULT = list;
+  :}
+  | symbol_id_list:list symbol_id:item {:
+    list.add(item);
+    RESULT = list;
+  :};
 
 /*. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . */ 
 
@@ -938,12 +1133,3 @@ opt_semi ::= /* nothing */
 empty ::= /* nothing */;
 
 /*----------------------------------------------------------------*/ 
-
-
-
-
-
-
-
-
-
